@@ -12,7 +12,6 @@ import os
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from matplotlib.colors import ListedColormap
 from matplotlib.patches import Patch
 import numpy as np
 
@@ -82,10 +81,21 @@ def draw_timeline(ax_is, ax_st, path, title, c_range=None, ncols=900, window=100
         ax_is.spines[s].set_visible(False)
     ax_is.set_title(title, loc='left', pad=2)
     # state image
+    # Drawn as vector rectangles (one per run of equal columns), not imshow: matplotlib
+    # writes a few-color image as a 2/4-bit indexed PDF image, which some viewers show blank.
     img = group_image(dense, d['reasons'], c0, c1, ncols)
-    cmap = ListedColormap(['#ffffff'] + GCOL)
-    ax_st.imshow(img + 1, aspect='auto', interpolation='none', cmap=cmap, vmin=0, vmax=5,
-                 extent=(first + c0, first + c1, len(order), 0))
+    colw = (c1 - c0) / ncols
+    for wi in range(img.shape[0]):
+        row = img[wi]
+        cuts = np.flatnonzero(np.diff(row)) + 1
+        starts = np.concatenate(([0], cuts))
+        ends = np.concatenate((cuts, [row.size]))
+        for g in range(5):
+            runs = [(first + c0 + a * colw, (b - a) * colw + colw * 0.3)
+                    for a, b in zip(starts, ends) if row[a] == g]
+            if runs:
+                ax_st.broken_barh(runs, (wi, 1), facecolors=GCOL[g], linewidth=0)
+    ax_st.set_ylim(len(order), 0)
     # scheduler separators and labels
     ticks, labels = [], []
     prev = None
@@ -113,7 +123,7 @@ def fig_timeline(va_json, gemm_json, va_res, gemm_res, out, gemm_zoom=None):
     if gemm_zoom:
         fig = plt.figure(figsize=(7.16, 4.0))
         gs = fig.add_gridspec(5, 2, height_ratios=[0.5, 2.2, 0.38, 0.5, 0.95], width_ratios=[1.35, 1],
-                              hspace=0.12, wspace=0.06, left=0.075, right=0.995, top=0.90, bottom=0.085)
+                              hspace=0.12, wspace=0.06, left=0.075, right=0.975, top=0.90, bottom=0.085)
         a1 = fig.add_subplot(gs[0, :]); b1 = fig.add_subplot(gs[1, :], sharex=a1)
         a2 = fig.add_subplot(gs[3, 0]); b2 = fig.add_subplot(gs[4, 0], sharex=a2)
         a3 = fig.add_subplot(gs[3, 1]); b3 = fig.add_subplot(gs[4, 1], sharex=a3)
@@ -129,6 +139,7 @@ def fig_timeline(va_json, gemm_json, va_res, gemm_res, out, gemm_zoom=None):
     if gemm_zoom:
         draw_timeline(a3, b3, gemm_json, '(c) GEMM zoom: cycles %d-%d' % tuple(gemm_zoom), c_range=gemm_zoom, ncols=700, res=gemm_res)
         b3.set_yticklabels([])
+        b3.set_xticks(range(gemm_zoom[0], gemm_zoom[1] + 1, 500))
         a3.set_ylabel('')
     handles = [Patch(color=c, label=n) for c, n in zip(GCOL, GNAME)] + [Patch(facecolor='#ffffff', edgecolor='#bdbdbd', label='not resident')]
     fig.legend(handles=handles, loc='upper center', ncol=6, frameon=False, bbox_to_anchor=(0.5, 1.0),

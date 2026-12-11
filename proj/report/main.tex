@@ -93,13 +93,9 @@ where each pair is a warp slot and its reason code in base~36. One refinement is
 
 \begin{figure*}[t]
 \centering
-\begin{minipage}[b]{0.67\textwidth}
-\includegraphics[width=\linewidth]{figs/viewer}
-\end{minipage}\hfill
-\begin{minipage}[b]{0.30\textwidth}
-\caption{The issueviz viewer on GEMM, zoomed to one barrier episode (cycles 32{,}300--33{,}100). Lanes show warp slots grouped by scheduler; the top tracks show issued instructions per cycle and resident warps. The tooltip lists the warp's reason and its issue-trace record with the instruction text. The tables follow the visible range: 31\% of warp-cycles are barrier waits and 9\% are TMA holds, yet the issue-trace table on the right has no record of either.}
+\includegraphics[width=\textwidth]{figs/viewer}
+\caption{The issueviz viewer on GEMM, zoomed to one barrier episode (cycles 32{,}300--33{,}100). Lanes show warp slots grouped by scheduler; the top tracks show issued instructions per cycle and resident warps. Black ticks mark issued instructions; hovering a lane shows the warp's reason and its issue-trace records with the instruction text. The tables follow the visible range: 31\% of warp-cycles are barrier waits and 9\% are TMA holds, yet the issue-trace table on the right has no record of either.}
 \label{fig:viewer}
-\end{minipage}
 \end{figure*}
 
 \section{Methodology}
