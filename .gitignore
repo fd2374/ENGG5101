@@ -1,0 +1,22 @@
+# macOS / editor junk
+__MACOSX/
+.DS_Store
+.claude/
+
+# Python
+__pycache__/
+*.pyc
+
+# LaTeX build outputs (the submitted PDF lives in proj/submission/)
+proj/report/*.aux
+proj/report/*.log
+proj/report/*.blg
+proj/report/*.bbl
+proj/report/*.out
+proj/report/*.fls
+proj/report/*.fdb_latexmk
+proj/report/*.synctex.gz
+proj/report/main.pdf
+
+# Packaged code zip duplicates proj/issue-viz and proj/report
+proj/submission/*.zip

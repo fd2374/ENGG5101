@@ -1,0 +1,54 @@
+== vectorAdd
+validation: ISSUE records 8464, committed warp instructions 8464, Selected warp-cycles 8464
+windows: 250 x 100 cycles, 250 with resident warps, 115 zero-issue, low (<= 0 issues): 115: issue/window 0.0 (all 33.9), resident 45.0 (all 45.1)
+  states all Dependency 61.1%, Drain 31.0%, Barrier/async wait 0.0%, Other 7.1%, Issued 0.8%
+             SB_MemGlobal 60.2%, Drain 31.0%, NoInstruction 5.0%, MathPipeThrottle 1.3%, SB_SpInt 0.8%, Selected 0.8%, MioThrottle 0.7%, NotSelected 0.1%
+  states low Dependency 61.8%, Drain 28.0%, Barrier/async wait 0.0%, Other 10.2%, Issued 0.0%
+             SB_MemGlobal 61.8%, Drain 28.0%, NoInstruction 10.2%
+  stall records all (681051) SB/MEM_GLOBAL 97.2%, READY_NO_ISSUE 1.9%, SB/SP_INT 0.9%
+  stall records low (319600) SB/MEM_GLOBAL 100.0%
+coverage: 61.1% of 1128216 warp-cycles carry an INSTRUCTION_ISSUE record
+  SB_MemGlobal        679586 warp-cycles  covered  97.4%
+  Drain               350151 warp-cycles  covered   0.0%
+  NoInstruction        56296 warp-cycles  covered   0.0%
+  MathPipeThrottle     14204 warp-cycles  covered  51.5%
+  SB_SpInt              9513 warp-cycles  covered  64.0%
+  Selected              8464 warp-cycles  covered 100.0%
+  MioThrottle           8361 warp-cycles  covered  67.3%
+  NotSelected           1323 warp-cycles  covered   0.4%
+  PipeStallOther         318 warp-cycles  covered 100.0%
+cross-tab (record -> WARP_STATE of same warp/cycle):
+  SB/MEM_GLOBAL        661704  SB_MemGlobal 100.0%
+  READY_NO_ISSUE        13255  MathPipeThrottle 55.1%, MioThrottle 42.4%, PipeStallOther 2.4%, NotSelected 0.0%
+  ISSUE                  8464  Selected 100.0%
+  SB/SP_INT              6092  SB_SpInt 100.0%
+== GEMM
+validation: ISSUE records 17956, committed warp instructions 17956, Selected warp-cycles 17956
+windows: 670 x 100 cycles, 670 with resident warps, 77 zero-issue, low (<= 0 issues): 77: issue/window 0.0 (all 26.8), resident 4.0 (all 4.0)
+  states all Dependency 59.7%, Drain 0.0%, Barrier/async wait 26.1%, Other 7.5%, Issued 6.7%
+             SB_TensorCore 30.0%, SB_MemShared 27.3%, Barrier 23.2%, Selected 6.7%, MioThrottle 5.8%, WaitTMA 2.9%, SB_SpInt 2.4%, NoInstruction 1.7%
+  states low Dependency 20.8%, Drain 0.0%, Barrier/async wait 50.6%, Other 28.6%, Issued 0.0%
+             Barrier 50.6%, SB_TensorCore 20.8%, MioThrottle 16.9%, NoInstruction 11.7%
+  stall records all (160352) SB/TENSOR 50.2%, SB/MEM_SHARED 45.6%, SB/SP_INT 3.9%, SB/OTHER 0.1%, READY_NO_ISSUE 0.1%, SB/SFU 0.1%, SB/MEM_GLOBAL 0.0%
+  stall records low (6400) SB/TENSOR 100.0%
+coverage: 66.5% of 268276 warp-cycles carry an INSTRUCTION_ISSUE record
+  SB_TensorCore        80480 warp-cycles  covered 100.0%
+  SB_MemShared         73078 warp-cycles  covered 100.0%
+  Barrier              62435 warp-cycles  covered   0.3%
+  Selected             17956 warp-cycles  covered 100.0%
+  MioThrottle          15621 warp-cycles  covered   0.8%
+  WaitTMA               7788 warp-cycles  covered   0.0%
+  SB_SpInt              6301 warp-cycles  covered 100.0%
+  NoInstruction         4428 warp-cycles  covered   0.0%
+  SB_Sfu                 128 warp-cycles  covered 100.0%
+  SB_MemGlobal            41 warp-cycles  covered 100.0%
+  Drain                   20 warp-cycles  covered   0.0%
+cross-tab (record -> WARP_STATE of same warp/cycle):
+  SB/TENSOR             80480  SB_TensorCore 100.0%
+  SB/MEM_SHARED         73078  SB_MemShared 100.0%
+  ISSUE                 17956  Selected 100.0%
+  SB/SP_INT              6301  SB_SpInt 100.0%
+  SB/OTHER                195  Barrier 100.0%
+  READY_NO_ISSUE          129  MioThrottle 100.0%
+  SB/SFU                  128  SB_Sfu 100.0%
+  SB/MEM_GLOBAL            41  SB_MemGlobal 100.0%

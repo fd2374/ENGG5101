@@ -1,0 +1,75 @@
+diff --git a/docs/tracing.md b/docs/tracing.md
+index c2fceb05..f2cd0e3d 100644
+--- a/docs/tracing.md
++++ b/docs/tracing.md
+@@ -33,6 +33,7 @@ independent of SM selection. Component names are independent: enabling
+ | `WARP_SCHEDULER` | Warp scheduling and issue decisions |
+ | `SCOREBOARD` | Register dependency reservation and release |
+ | `INSTRUCTION_ISSUE` | `ISSUE`, `STALL_SCOREBOARD`, and `STALL_READY_NO_ISSUE`, with warp, PC, instruction class/text and scoreboard producer class |
++| `WARP_STATE` | One record per scheduler per cycle: `iss=<0/1> ws=<wid>:<code>,...`, the NCU-style stall class of every supervised warp (`code` indexes `warp_stall_reason_t` in base 36: `0` Selected ... `i` NotSelected; the trace-only code `z` marks a functionally finished warp that still holds its slot, e.g. waiting for store acknowledgments) |
+ | `PTX_IR` | PTX extraction commands, selected files and loading overrides |
+ | `PTX_INST_EXEC` | Functional PTX instruction execution |
+ | `MMA` | MMA/WMMA shapes, completion, fragment values, lane mappings and matrix load/store details |
+diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
+index 9e5c8ab6..077baa35 100644
+--- a/src/gpgpu-sim/shader.cc
++++ b/src/gpgpu-sim/shader.cc
+@@ -1075,6 +1075,11 @@ void shader_core_stats::print(FILE *fout) const {
+   }
+   fprintf(fout, "gpgpu_n_tot_thrd_icount = %lld\n", thread_icount_uarch);
+   fprintf(fout, "gpgpu_n_tot_w_icount = %lld\n", warp_icount_uarch);
++  // Per-SM committed warp instructions, used to validate per-SM issue traces.
++  fprintf(fout, "gpgpu_w_icount_per_sm =");
++  for (unsigned i = 0; i < m_config->num_shader(); i++)
++    fprintf(fout, " %u", m_num_sim_winsn[i]);
++  fprintf(fout, "\n");
+ 
+   fprintf(fout, "gpgpu_n_stall_shd_mem = %d\n", gpgpu_n_stall_shd_mem);
+   fprintf(fout, "gpgpu_n_mem_read_local = %d\n", gpgpu_n_mem_read_local);
+@@ -2835,6 +2840,11 @@ void scheduler_unit::cycle() {
+     m_stats->shader_cycle_distro[2]++;  // pipeline stalled
+ 
+   // NCU-style per-warp stall classification
++  // WARP_STATE tracing: emit the classification of every supervised warp as
++  // one compact record per scheduler per cycle ("wid:code" pairs, where code
++  // indexes warp_stall_reason_t in base 36).
++  const bool trace_warp_state = SHADER_DTRACE(WARP_STATE);
++  std::string warp_state_buf;
+   for (auto it = m_supervised_warps.begin(); it != m_supervised_warps.end();
+        ++it) {
+     if (*it == NULL || (*it)->done_exit()) continue;
+@@ -2978,6 +2988,23 @@ void scheduler_unit::cycle() {
+       }
+     }
+     m_stats->warp_stall_counts[reason]++;
++    if (trace_warp_state) {
++      static const char kReasonCode[] = "0123456789abcdefghijklmnopqrstuvwxyz";
++      static_assert(NUM_STALL_REASONS <= 36, "WARP_STATE code space");
++      char code = kReasonCode[reason];
++      // Trace-only refinement: a functionally finished warp that still holds
++      // its slot (outstanding stores or in-flight instructions) is "draining".
++      if (reason == STALL_NO_INSTRUCTION && warp(wid).functional_done())
++        code = 'z';
++      char rec[24];
++      snprintf(rec, sizeof(rec), "%s%u:%c", warp_state_buf.empty() ? "" : ",",
++               wid, code);
++      warp_state_buf += rec;
++    }
++  }
++  if (trace_warp_state && !warp_state_buf.empty()) {
++    SCHED_GPPRINTF_COMPONENT(WARP_STATE, "iss=%d ws=%s\n", issued_inst ? 1 : 0,
++                             warp_state_buf.c_str());
+   }
+ }
+ 
+diff --git a/src/trace_streams.tup b/src/trace_streams.tup
+index 4cf34dfd..405ad391 100644
+--- a/src/trace_streams.tup
++++ b/src/trace_streams.tup
+@@ -42,5 +42,6 @@ TS_TUP_BEGIN( trace_streams_type )
+     TS_TUP( NAMED_BARRIER ),
+     TS_TUP( TCGEN05 ),
+     TS_TUP( MMA ),
++    TS_TUP( WARP_STATE ),
+     TS_TUP( NUM_TRACE_STREAMS )
+ TS_TUP_END( trace_streams_type )

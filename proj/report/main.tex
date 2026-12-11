@@ -1,0 +1,223 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{pdftitle={Visualizing Instruction Issue and Stalls in FlashGPU-Sim},
+  pdfauthor={He Danyang, Sun Shengyao, Zhang Hengyuan}}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+\newcommand{\cc}[1]{\texttt{\small #1}}
+\begin{document}
+
+\title{Visualizing Instruction Issue and Stalls in FlashGPU-Sim}
+
+\author{\IEEEauthorblockN{He Danyang, Sun Shengyao, Zhang Hengyuan}
+\IEEEauthorblockA{Group 5, ENGG 5101 Advanced Computer Architecture\\
+The Chinese University of Hong Kong}}
+
+\maketitle
+
+\begin{abstract}
+A GPU streaming multiprocessor (SM) hides latency by switching among warps; when no warp can issue, issue capacity is lost. FlashGPU-Sim reports warp stalls only as end-of-run totals, and its per-cycle \cc{INSTRUCTION\_ISSUE} trace is a text log of hundreds of megabytes per SM. We build \emph{issueviz}, a parser, a self-contained browser timeline in the spirit of Konata, and pprof-style summaries, and use it to relate low-issue periods to stall events. Auditing the trace against the simulator source shows that it records only the warps the scheduler examines: on a CUDA vector addition and a Triton TMA GEMM, only 59\% and 67\% of warp-cycles carry any record, and \cc{STALL\_SCOREBOARD} records with an \cc{OTHER} producer are in fact MIO throttling or barrier waits. We therefore add \cc{WARP\_STATE}, a trace (from a 27-line simulator patch) that emits the simulator's NCU-style stall class for every resident warp in every cycle at 8--32\% of the size of the issue trace. Issue records match committed warp instructions exactly on all 170 SMs. In the zero-issue windows that make up 45\% of vector addition's run, the issue trace attributes every stall to scoreboard dependencies, whereas \cc{WARP\_STATE} shows that a third of the warp-cycles belong to finished warps waiting for store acknowledgments; in GEMM, half are barrier waits behind the one warp that issues TMA copies. Tracing one SM has no measurable wall-clock cost (differences stay within $\pm$5\% run-to-run noise); trace size, not simulation time, is the cost.
+\end{abstract}
+
+\section{Introduction}
+GPUs tolerate long latencies by keeping many warps resident on each SM and issuing from whichever warp is ready~\cite{tesla,twolevel}. When every resident warp is blocked in the same cycle, an issue slot is wasted, and the reason it is wasted determines the fix: a memory-bound kernel needs more parallelism or locality, while a barrier-bound kernel needs better work distribution. Cycle-level simulators such as GPGPU-Sim~\cite{gpgpusim}, Accel-Sim~\cite{accelsim}, and its successor FlashGPU-Sim~\cite{flashgpusim} expose exactly this information internally, but they summarize it as end-of-run counters. A total says that 56\% of warp-cycles waited on global memory; it does not say \emph{when} issue activity collapsed or which stalls coincided with the collapse.
+
+FlashGPU-Sim also offers a runtime trace component, \cc{INSTRUCTION\_ISSUE}, that logs \cc{ISSUE}, \cc{STALL\_SCOREBOARD}, and \cc{STALL\_READY\_NO\_ISSUE} events per warp. For a 2M-element vector addition on one SM it produces 688{,}480 records (150\,MB) over 25k cycles, which is impractical to read. CPU simulators solved a similar problem with pipeline viewers such as Konata~\cite{konata}, and profilers such as pprof~\cite{pprof} pair views with flat/cumulative tables. Our question is: \emph{how can instruction-issue and stall events be visualized to reveal periods of low issue activity, and which stalls coincide with them?}
+
+This report makes four contributions:
+\begin{itemize}
+\item A semantic audit of \cc{INSTRUCTION\_ISSUE} against the simulator source and against the simulator's own stall classifier, showing which events each record represents and which warp-cycles it cannot see (Section~\ref{sec:audit}).
+\item \cc{WARP\_STATE}, a small simulator patch that traces the existing NCU-style~\cite{ncu} classification of every resident warp each cycle, including a trace-only \emph{Drain} state for exited warps that still hold their slot (Section~\ref{sec:warpstate}).
+\item \emph{issueviz}: a one-pass parser, a dependency-free HTML timeline with filters and tooltips, pprof-style tables, and a low-issue window analysis (Section~\ref{sec:viz}).
+\item An evaluation on two workloads covering validation, the stall composition of low-issue windows, trace coverage, and logging overhead (Section~\ref{sec:eval}).
+\end{itemize}
+
+\section{Background}
+\label{sec:bg}
+\textbf{Issue in FlashGPU-Sim.} We use the bundled RTX~5090 configuration (\cc{SM120\_RTX5090}): 170 SMs, each with four warp schedulers (sub-cores) that own every fourth warp slot, 48 warp slots per SM, loose round-robin priority, and at most one instruction per warp per cycle. Each cycle, a scheduler walks its warps in priority order. A warp is \emph{skipped} if it is waiting (at a barrier, or exited), is held after issuing a TMA operation, or has an empty instruction buffer. Otherwise the scheduler tests readiness: no scoreboard collision, named barrier ready, and the shared-memory and MIO issue intervals satisfied. A ready warp issues if its execution pipe has a free slot; the walk stops after the first issue.
+
+\textbf{Stall classification.} After the walk, the simulator classifies \emph{every} resident warp into one of 19 NCU-style reasons (e.g., \cc{SB\_MemGlobal}, \cc{Barrier}, \cc{MioThrottle}, \cc{NoInstruction}, \cc{Selected}) and accumulates them into a ``Warp Stall Breakdown'' printed at the end of the run~\cite{ncu}. This classification is complete but has no time dimension.
+
+\textbf{Visualization tools.} AerialVision~\cite{aerialvision}, shipped with GPGPU-Sim, plots time-lapse statistics per SM (IPC, cache misses) but not per-warp states. Konata~\cite{konata} draws one lane per instruction with pipeline stages for gem5 and RISC-V cores. pprof~\cite{pprof} combines graphical views with flat and cumulative tables that sum to 100\%. Our viewer borrows the lane timeline from Konata (one lane per warp slot rather than per instruction) and the table style from pprof.
+
+\section{What the Issue Trace Records}
+\label{sec:audit}
+Table~\ref{tab:events} summarizes where each \cc{INSTRUCTION\_ISSUE} event is emitted in \cc{scheduler\_unit::cycle()}. Three properties matter for interpretation.
+
+\emph{Skipped warps leave no record.} Warps that are waiting, held after a TMA issue, or without an instruction never reach the readiness test, so barrier waits, exited warps, TMA holds, and instruction-fetch waits are invisible.
+
+\emph{\cc{STALL\_SCOREBOARD} is a composite.} It is emitted whenever the combined readiness test fails, not only on a register collision. Its producer field comes from the scoreboard's collision lookup, which returns \cc{OTHER} when no register collides. A record \cc{SB/OTHER} therefore usually means a barrier or issue-interval stall, not a dependency.
+
+\emph{The walk stops at the first issue.} Warps behind the issuing warp in priority order are not examined in that cycle, so the trace undersamples busy cycles. Stall records are therefore records, not stalled cycles, and their shares cannot be read as time fractions.
+
+\begin{table}[t]
+\caption{Emission conditions of \cc{INSTRUCTION\_ISSUE} events.}
+\label{tab:events}
+\centering\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+\toprule
+Event & Emitted when \\
+\midrule
+\cc{ISSUE} & an examined warp issues (one per warp instruction) \\
+\cc{STALL\_SCOREBOARD} & combined readiness test fails: register collision, \emph{or} named barrier not ready, \emph{or} shared-load/store or MIO issue interval not elapsed. Producer = worst colliding register's producer; \cc{OTHER} if none collides \\
+\cc{STALL\_READY\_} & test passes but no free \\
+\quad\cc{NO\_ISSUE} & execution-pipe slot \\
+(no record) & warp waiting (barrier, exited), held after a TMA issue, or with an empty instruction buffer; warps after the first issue of the cycle \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{The WARP\_STATE Trace}
+\label{sec:warpstate}
+Because the classifier already visits every resident warp each cycle, a complete per-warp timeline costs one string append per warp. Our patch adds a trace component \cc{WARP\_STATE} that prints one record per scheduler per cycle,
+\begin{center}\cc{iss=1 ws=0:8,4:8,8:0,...}\end{center}
+where each pair is a warp slot and its reason code in base~36. One refinement is trace-only and leaves the printed statistics unchanged: when the classifier reports \cc{NoInstruction} for a warp that has functionally finished, we emit a separate code, \emph{Drain}. Such a warp has executed \cc{ret} but keeps its slot until its outstanding stores are acknowledged and its pipeline is empty (\cc{hardware\_done()}), and its CTA cannot release resources until then. The patch also prints committed warp instructions per SM so that issue traces can be validated per SM. In total it adds 27 lines to \cc{shader.cc}, one to the trace-component list, and one documentation row; the component obeys the existing \cc{-trace\_sampling\_core} filter.
+
+\section{issueviz: Parser, Viewer, and Analysis}
+\label{sec:viz}
+\textbf{Parser.} A streaming Python parser reads the simulator log once, keeps the records of one SM within an optional cycle range, de-duplicates instruction text per PC, run-length encodes each warp's state sequence, and writes a columnar, delta-encoded JSON document. Stall records and state warp-cycles are kept as separate quantities throughout.
+
+\textbf{Viewer.} A build step embeds the JSON into a single HTML file with no external dependencies, so it can be opened from a file or attached to a report. The page (Fig.~\ref{fig:viewer}) shows an issue-rate track, a resident-warp track, and one lane per warp slot grouped by scheduler. Lanes are colored by five state groups: dependency (any scoreboard reason), drain, barrier or asynchronous wait, issued, and a folded ``other'' group (not selected, pipe or MIO throttle, instruction fetch). Five groups is a deliberate limit: we checked the colors with a color-vision-deficiency validator, and only four saturated hues stay distinguishable when any two can be adjacent, so the fifth group is a neutral gray and finer reasons appear in tooltips and tables. Scrolling zooms around the cursor, dragging pans, and filters restrict the cycle range, schedulers, and warps. Below the timeline, pprof-style tables are recomputed for the visible range: warp-cycles per reason with running totals, issue-trace records per event and producer, the top PCs by stall records with their instruction text, and the lowest-issue windows, each of which zooms the view when clicked.
+
+\textbf{Low-issue windows.} We split the run into fixed 100-cycle windows, keep windows with at least one resident warp, and define low-issue windows as those at or below the 10th percentile of \cc{ISSUE} count (ties included). We compare their stall composition with that of the whole run, once with issue-trace stall records and once with \cc{WARP\_STATE} warp-cycles.
+
+\begin{figure*}[t]
+\centering
+\begin{minipage}[b]{0.67\textwidth}
+\includegraphics[width=\linewidth]{figs/viewer}
+\end{minipage}\hfill
+\begin{minipage}[b]{0.30\textwidth}
+\caption{The issueviz viewer on GEMM, zoomed to one barrier episode (cycles 32{,}300--33{,}100). Lanes show warp slots grouped by scheduler; the top tracks show issued instructions per cycle and resident warps. The tooltip lists the warp's reason and its issue-trace record with the instruction text. The tables follow the visible range: 31\% of warp-cycles are barrier waits and 9\% are TMA holds, yet the issue-trace table on the right has no record of either.}
+\label{fig:viewer}
+\end{minipage}
+\end{figure*}
+
+\section{Methodology}
+\label{sec:method}
+We build FlashGPU-Sim (commit \cc{291fbe1}) with GCC~13.3 and CUDA~12.8 and run it with eight OpenMP threads on a 64-core host under WSL2 (Ubuntu~24.04). The simulator is deterministic, and tracing does not perturb simulated timing: all twelve benchmark runs of a workload, traced or not, report identical cycle counts (31{,}874 for vectorAdd, 73{,}038 for GEMM). We use the two bundled workloads named in our proposal.
+\emph{vectorAdd} adds two 2M-element vectors with 256-thread CTAs; SM~0 executes 46 CTAs (368 warps of 23 instructions each). It is a validation case with an easily derived instruction count.
+\emph{GEMM} replays the bundled Triton~\cite{triton} TMA GEMM ($M{=}2560$, $N{=}64$, $K{=}2560$, 64$\times$64$\times$64 tiles, four stages); its 40 CTAs of four warps each leave SM~0 with a single CTA. It mixes TMA loads, shared memory, tensor-core MMA, and barriers.
+We trace SM~0 and compare four configurations: no tracing (baseline), \cc{INSTRUCTION\_ISSUE}, \cc{WARP\_STATE}, and both, with three repetitions each for timing. An additional run per workload sets the MIO issue interval to zero to test the meaning of \cc{SB/OTHER} records.
+
+\section{Evaluation}
+\label{sec:eval}
+\subsection{Validation}
+\label{sec:validation}
+Table~\ref{tab:valid} lists the checks. On SM~0 the number of \cc{ISSUE} records equals the committed warp instructions printed by the simulator and the number of \cc{Selected} warp-cycles in \cc{WARP\_STATE} (8{,}464 and 17{,}956), and for vectorAdd it equals the derived 368$\times$23. The parser's record counts equal \cc{grep} counts on the raw log, and the viewer reads the same JSON. To validate beyond one SM, we streamed an all-SM run of each workload through a counter without storing it: \cc{ISSUE} records match committed instructions on every SM (GEMM's 40 CTAs occupy 40 SMs; the others record zero of both), and \cc{WARP\_STATE} warp-cycles per reason equal the simulator's Warp Stall Breakdown exactly for all 19 reasons once Drain is folded back into \cc{NoInstruction}.
+
+\begin{table}[t]
+\caption{Validation of trace counts (SM 0 unless noted).}
+\label{tab:valid}
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}Xrr@{}}
+\toprule
+Check & vectorAdd & GEMM \\
+\midrule
+\cc{ISSUE} records & 8{,}464 & 17{,}956 \\
+Committed warp instructions & 8{,}464 & 17{,}956 \\
+\cc{Selected} warp-cycles & 8{,}464 & 17{,}956 \\
+Parser records = \cc{grep} count & yes & yes \\
+All SMs: \cc{ISSUE} records & 1{,}437{,}544 & 718{,}240 \\
+\quad SMs where records = committed & 170/170 & 170/170 \\
+All SMs: \cc{WARP\_STATE} warp-cycles & 194.0M & 10.7M \\
+\quad reasons equal to breakdown & 19/19 & 19/19 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/timeline}
+\caption{Static timelines produced by issueviz for SM~0. Each lane is a warp slot colored by its dominant state group per pixel; the top track is IPC per 100-cycle window, with zero-issue windows shaded. (a) vectorAdd: warps wait on global loads, issue briefly, then drain until store acknowledgments return. (b) GEMM: one CTA of four warps. (c) A 2{,}000-cycle zoom of GEMM: while warp~0 is held after issuing TMA copies (gray), warps 1--3 wait at the barrier (pink).}
+\label{fig:timeline}
+\end{figure*}
+
+\subsection{What the timelines show}
+Fig.~\ref{fig:timeline}(a) shows the life of every warp slot in vectorAdd. A warp starts with a short instruction-fetch wait, issues its loads, and then waits on global memory (blue) for most of its life. Once the loads return, it issues the add, the store, and \cc{ret} within a few cycles, and then \emph{drains} (yellow) for 1{,}034 cycles on average (median 1{,}090) until its stores are acknowledged. The slot then stays empty (white) for another 133 cycles on average, until all eight warps of the CTA have drained and a new CTA launches. Drain accounts for 33.7\% of all warp-cycles on SM~0 and for a third of the warp-cycles in zero-issue windows, yet it produces no issue-trace record. The diagonal bands reflect CTAs launched one after another as slots free up.
+
+GEMM (Fig.~\ref{fig:timeline}(b,c)) has only one warp per scheduler, so there is nothing to switch to: every dependency becomes lost issue slots. The zoom shows the software pipeline of the K loop: short issue bursts, waits on shared-memory loads (\cc{SB\_MemShared}) and tensor-core results (\cc{SB\_TensorCore}), and periodic barrier episodes. The per-warp lanes show that these episodes are asymmetric. All four warps execute the same instruction stream, but only warp~0 holds the elected thread whose predicate enables the TMA copies, and the simulator holds a warp for 168 cycles after each TMA issue (\cc{MioThrottle}, 23\% of warp~0's cycles). Warps 1--3 meanwhile wait at the next barrier for warp~0: barriers take 29--30\% of their cycles but only 5\% of warp~0's. Before the steady state, a 1{,}000-cycle instruction-fetch phase is followed by 3{,}500 cycles of mostly barrier waits (69\%) and TMA holds (22\%) while the first tiles arrive.
+
+\subsection{Stall composition of low-issue windows}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/composition}
+\caption{Stall composition of the whole run versus low-issue windows, as reported by issue-trace stall records (left; records mapped to the group they nominally claim) and by \cc{WARP\_STATE} warp-cycles (right). Numbers are percentages.}
+\label{fig:comp}
+\end{figure}
+
+Low issue activity is common. In vectorAdd, 112 of 250 windows (45\%) issue nothing, so the 10th-percentile threshold is zero and the low-issue set is exactly the zero-issue windows; GEMM has 77 zero-issue windows out of 670 (11\%). Low issue in vectorAdd is not an occupancy shortage: zero-issue windows have 45.3 resident warps on average, the same as the whole run (45.2).
+
+Fig.~\ref{fig:comp} contrasts the two traces. Read naively, the issue trace attributes 100\% of the stall records in low-issue windows to scoreboard dependencies in both workloads (global memory for vectorAdd, tensor core for GEMM). \cc{WARP\_STATE} disagrees. In vectorAdd's zero-issue windows, 55\% of warp-cycles wait on global memory, 34\% are draining warps, and 10\% wait for instruction fetch, so the slots are occupied but a third of them hold warps that will never issue again. In GEMM's zero-issue windows, barrier waits dominate (51\%), followed by tensor-core dependencies (21\%), the post-TMA hold (17\%), and instruction fetch (12\%). Both conclusions point to remedies the issue trace does not suggest: for vectorAdd, earlier slot release or more resident CTAs; for GEMM, taking the TMA issue off the critical path of the barrier (e.g., a dedicated producer warp) or more CTAs per SM.
+
+\subsection{What each record means}
+\begin{table}[t]
+\caption{Share of warp-cycles per state and the share of them that carry an issue-trace record (coverage), SM 0.}
+\label{tab:cov}
+\centering\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{vectorAdd} & \multicolumn{2}{c}{GEMM} \\
+State & share & covered & share & covered \\
+\midrule
+Dep.: global memory & 56.6\% & 97.4\% & $<$0.1\% & 100\% \\
+Dep.: shared memory & 0 & -- & 27.2\% & 100\% \\
+Dep.: tensor core & 0 & -- & 30.0\% & 100\% \\
+Dep.: ALU, SFU & 0.8\% & 66.0\% & 2.4\% & 100\% \\
+Barrier & 0 & -- & 23.3\% & 0.3\% \\
+TMA wait & 0 & -- & 2.9\% & 0 \\
+MIO throttle / TMA hold & 2.7\% & 83.0\% & 5.8\% & 0.8\% \\
+Drain & 33.7\% & 0 & $<$0.1\% & 0 \\
+Instruction fetch & 5.0\% & 0 & 1.7\% & 0 \\
+Issued & 0.7\% & 100\% & 6.7\% & 100\% \\
+Other (throttle, not sel.) & 0.5\% & 7.8\% & 0 & -- \\
+\midrule
+All warp-cycles & 100\% & 58.7\% & 100\% & 66.5\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:cov} measures, for each \cc{WARP\_STATE} reason, how many of its warp-cycles have at least one issue-trace record for the same warp and cycle. Only 58.7\% (vectorAdd) and 66.5\% (GEMM) of warp-cycles are covered. Drain, barrier, TMA waits, the post-TMA hold, and instruction fetch are almost entirely invisible, exactly as the audit in Section~\ref{sec:audit} predicts. Dependency states are mostly covered, and every uncovered dependency cycle in vectorAdd is one in which another warp of the same scheduler issued first and ended the walk. Cross-tabulating each record with the state of the same warp in the same cycle confirms the composite nature of \cc{STALL\_SCOREBOARD}: in vectorAdd, all 24{,}676 \cc{SB/OTHER} records fall in \cc{MioThrottle} cycles, and 98\% of \cc{STALL\_READY\_NO\_ISSUE} records do too; in GEMM, all 195 \cc{SB/OTHER} records are barrier waits. The MIO-interval experiment agrees: with the interval set to zero, vectorAdd's \cc{SB/OTHER} records disappear entirely and its \cc{STALL\_READY\_NO\_ISSUE} records fall from 25{,}101 to 13{,}255, while the run becomes slightly longer (32{,}257 instead of 31{,}874 cycles), so the throttle does not limit performance. GEMM's records and cycle count do not change at all, consistent with its \cc{SB/OTHER} records being barrier waits and its \cc{MioThrottle} cycles being TMA holds. Every other pairing of record and state matches its nominal meaning (e.g., \cc{SB/MEM\_GLOBAL}$\rightarrow$\cc{SB\_MemGlobal} 100\%).
+
+\subsection{Overhead and trace size}
+\begin{table}[t]
+\caption{Wall time and log size when tracing SM 0 (8 threads, mean $\pm$ s.d. of 3 runs; II = \cc{INSTRUCTION\_ISSUE}, WS = \cc{WARP\_STATE}). Wall time includes simulator start-up.}
+\label{tab:overhead}
+\centering\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{vectorAdd} & \multicolumn{2}{c}{GEMM} \\
+Trace & wall (s) & log (MB) & wall (s) & log (MB) \\
+\midrule
+none & 44.8 $\pm$ 0.5 & 0.2 & 55.5 $\pm$ 1.4 & 0.2 \\
+II & 46.8 $\pm$ 1.1 & 150.6 & 56.1 $\pm$ 0.7 & 61.2 \\
+WS & 43.8 $\pm$ 1.0 & 12.4 & 54.6 $\pm$ 0.3 & 19.5 \\
+II + WS & 45.0 $\pm$ 1.6 & 162.8 & 55.9 $\pm$ 0.5 & 80.5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:overhead} reports wall-clock time and log size. All differences in wall time are within $\pm$5\% and within run-to-run variation (s.d. up to 1.6\,s), so tracing one SM has no measurable time cost. Size is the cost, as we expected in the proposal: the issue trace adds 150\,MB for vectorAdd and 61\,MB for GEMM, whereas \cc{WARP\_STATE} adds 12\,MB and 19\,MB (8\% and 32\% of the issue trace) while covering every warp-cycle. Downstream, the parser reads the combined 163\,MB vectorAdd log in 2.1\,s and writes a 12.1\,MB JSON document (3.1\,MB for GEMM). The self-contained viewer (12.1\,MB) reaches its load event 180\,ms after navigation in Chromium, of which about 95\,ms parse the data, prepare the arrays, and draw the first frame (80\,ms and 33\,ms for GEMM). Tracing all 170 SMs multiplies the volume: the all-SM vectorAdd validation run emitted 138 million trace lines (about 28\,GB), which we could only stream through a counter. This is why the parser and viewer operate on one SM and a bounded cycle range.
+
+\section{Limitations}
+We trace one SM; SMs in these workloads are statistically alike, but load-imbalanced kernels would need several. \cc{WARP\_STATE} inherits the simulator's NCU-style classification, which checks reasons in a fixed order and reports one reason per warp-cycle; it records no PC, so per-instruction attribution still comes from the issue trace. Drain is inferred from \cc{functional\_done()} and also covers in-flight instructions, not only stores. We evaluated two small workloads; larger kernels would need sampling or on-the-fly aggregation, since the viewer holds a dense warp-by-cycle array. Memory-system events are out of scope.
+
+\section{Conclusion}
+Visualizing FlashGPU-Sim's issue trace was the starting point, but the most useful lesson came from checking what the trace means. The existing \cc{INSTRUCTION\_ISSUE} records are precise for issues and dependencies yet blind to a third to two fifths of warp-cycles, and in low-issue windows that blindness hides the draining warps (vectorAdd, a third of warp-cycles) and barrier waits (GEMM, half) behind a picture of pure dependency stalls. The \cc{WARP\_STATE} trace, added by a 27-line patch, closes the gap at 8--32\% of the issue trace's size, and a dependency-free timeline with pprof-style tables makes the result easy to inspect. The patch, parser, viewer, and scripts are included with this report.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

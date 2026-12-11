@@ -1,0 +1,13 @@
+FlashGPU-Sim (build flashgpu-sim_git-commit-291fbe17-modified_0.0) configured with AccelWattch.
+setup_environment succeeded
+/usr/local/cuda/bin/nvcc -O2 -std=c++17 -cudart shared -gencode arch=compute_120a,code=sm_120a -gencode arch=compute_120a,code=compute_120a vectorAdd.cu -o /gpgpu-sim/tutorials/vectorAdd/run/trace_nomio/vectorAdd
+	libcudart.so.12 => /gpgpu-sim/lib/gcc-11.4.0/cuda-12080/release/libcudart.so.12 (0x0000ffffa8910000)
+91:-gpgpu_mio_issue_interval 0
+274:-trace_enabled 1
+275:-trace_components INSTRUCTION_ISSUE
+276:-trace_sampling_core 0
+OMP_NUM_THREADS=8 limit=1800s
+wall_seconds=57.558 user_seconds=259.067 sys_seconds=4.997
+exit=0
+-rw-r--r-- 1 root root 149941660 Oct  9 15:23 simulation.log
+docker_exit=0

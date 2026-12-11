@@ -1,0 +1,18 @@
+{
+ "lines": 17869677,
+ "issue_total": 718240,
+ "stall_total": 6414197,
+ "drain_warp_cycles": 800,
+ "per_sm": {
+  "n_sms": 170,
+  "sms_with_issue": 40,
+  "mismatches": [],
+  "n_mismatch": 0,
+  "w_icount_total": 718240
+ },
+ "warp_state": {
+  "trace_total": 10734460,
+  "stats_total": 10734460,
+  "reasons_mismatched": {}
+ }
+}

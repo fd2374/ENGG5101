@@ -1,0 +1,72 @@
+# FlashGPU-Sim CI base image.
+# Branch sources are mounted at runtime and are never baked into this image.
+
+ARG CUDA_IMAGE=nvidia/cuda:12.8.0-base-ubuntu22.04
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.8.0
+
+FROM ${UV_IMAGE} AS uv
+FROM ${CUDA_IMAGE}
+
+ARG GTEST_VERSION=1.12.1
+ARG PYTHON_VERSION=3.12.3
+ARG NUMPY_VERSION=2.4.0
+ARG TORCH_VERSION=2.9.0
+ARG TRITON_VERSION=3.5.0
+ARG PYTORCH_CPU_INDEX=https://download.pytorch.org/whl/cpu
+ARG CUDA_NVCC_VERSION=12.8.61-1
+ARG CUDA_CUDART_VERSION=12.8.57-1
+ARG CUDA_CCCL_VERSION=12.8.55-1
+ARG CUDA_BINUTILS_VERSION=12.8.55-1
+
+LABEL org.opencontainers.image.title="FlashGPU-Sim CI"
+LABEL org.opencontainers.image.description="CUDA, simulator test, and Triton compiler dependencies for FlashGPU-Sim"
+LABEL org.opencontainers.image.source="https://github.com/FlashGPU-Sim/FlashGPU-Sim"
+LABEL org.opencontainers.image.version="cuda12.8-gtest${GTEST_VERSION}-triton${TRITON_VERSION}"
+
+# Prevent interactive prompts during package installation
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Set CUDA environment variables
+ENV CUDA_INSTALL_PATH=/usr/local/cuda
+ENV PATH="${CUDA_INSTALL_PATH}/bin:${PATH}"
+ENV LD_LIBRARY_PATH="${CUDA_INSTALL_PATH}/lib64:${LD_LIBRARY_PATH}"
+ENV LIBRARY_PATH="${CUDA_INSTALL_PATH}/lib64/stubs"
+
+# Install simulator build and correctness-test dependencies.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    # Minimal CUDA compiler and binary-inspection tools
+    "cuda-nvcc-12-8=${CUDA_NVCC_VERSION}" \
+    "cuda-nvvm-12-8=${CUDA_NVCC_VERSION}" \
+    "cuda-crt-12-8=${CUDA_NVCC_VERSION}" \
+    "cuda-cudart-12-8=${CUDA_CUDART_VERSION}" \
+    "cuda-cudart-dev-12-8=${CUDA_CUDART_VERSION}" \
+    "cuda-driver-dev-12-8=${CUDA_CUDART_VERSION}" \
+    "cuda-cccl-12-8=${CUDA_CCCL_VERSION}" \
+    "cuda-cuobjdump-12-8=${CUDA_BINUTILS_VERSION}" \
+    "cuda-nvdisasm-12-8=${CUDA_BINUTILS_VERSION}" \
+    # Build essentials
+    build-essential \
+    g++ \
+    gcc \
+    make \
+    python3 \
+    python3-tomli \
+    # Required by GPGPU-Sim build
+    xutils-dev \
+    bison \
+    flex \
+    zlib1g-dev \
+    libglu1-mesa-dev \
+    # Version control (for checkout in CI)
+    git \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# --- slim tail (pilot): identical to Dockerfile.ci up to the apt layer above so
+# the cached layer is reused; skips GoogleTest and the Python/Triton/Torch stack,
+# which the vector-add run does not need.
+WORKDIR /gpgpu-sim
+ENV GPGPUSIM_ROOT=/gpgpu-sim
+ENV PTXAS_CUDA_INSTALL_PATH=${CUDA_INSTALL_PATH}
+RUN git config --system --add safe.directory /gpgpu-sim
+CMD ["bash"]

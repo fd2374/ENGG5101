@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FlashGPU-Sim issue timeline: __TITLE__</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --surface-1: #ffffff;
+  --surface-2: #f6f6f6;
+  --rule: #e2e2e2;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --g-dep: #257de0;      /* scoreboard dependency */
+  --g-noinst: #f2a600;   /* drain: exited warp, stores pending */
+  --g-sync: #ee7fac;     /* barrier / async wait */
+  --g-issued: #008a17;   /* issued */
+  --g-ready: #8c8c8c;    /* folded "other": not selected, throttle, fetch */
+  --accent: #191919;
+  font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--text-primary);
+  background: var(--surface-1);
+}
+body { margin: 0; }
+.viz-root { padding: 12px 16px 24px; }
+h1 { font-size: 17px; margin: 0 0 2px; font-weight: 600; }
+.sub { color: var(--text-secondary); margin-bottom: 10px; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin: 6px 0 8px; }
+.controls label { color: var(--text-secondary); }
+.controls input[type=number] { width: 84px; }
+.controls input[type=text] { width: 110px; }
+button { font: inherit; padding: 2px 9px; border: 1px solid var(--rule); background: var(--surface-2); border-radius: 4px; cursor: pointer; }
+button:hover { border-color: #bbb; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 4px 0 8px; }
+.legend .item { display: flex; align-items: center; gap: 6px; padding: 2px 8px; border: 1px solid var(--rule); border-radius: 12px; cursor: pointer; user-select: none; }
+.legend .item.off { opacity: 0.35; }
+.legend .sw { width: 11px; height: 11px; border-radius: 3px; }
+.legend .cnt { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+#stage { position: relative; border: 1px solid var(--rule); border-radius: 6px; overflow: hidden; }
+canvas { display: block; }
+#tip { position: absolute; pointer-events: none; background: #ffffff; border: 1px solid #cfcfcf; border-radius: 6px;
+       box-shadow: 0 2px 10px rgba(0,0,0,.12); padding: 7px 9px; font-size: 12px; max-width: 400px; display: none; z-index: 5; }
+#tip .k { color: var(--text-secondary); }
+#tip .sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; margin-top: 14px; }
+.panel h2 { font-size: 13px; margin: 0 0 4px; font-weight: 600; }
+.panel .note { color: var(--text-secondary); font-size: 12px; margin-bottom: 4px; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 2px 6px; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+th { color: var(--text-secondary); font-weight: 500; }
+td.l, th.l { text-align: left; }
+td.code { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; white-space: normal; text-align: left; }
+tr.click { cursor: pointer; }
+tr.click:hover td { background: var(--surface-2); }
+.meta td { text-align: left; }
+.hint { color: var(--text-secondary); font-size: 12px; margin-top: 4px; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <h1 id="title"></h1>
+  <div class="sub" id="subtitle"></div>
+  <div class="controls">
+    <label>Cycles <input type="number" id="c0"> to <input type="number" id="c1"></label>
+    <button id="apply">Apply</button>
+    <button id="zin">Zoom in</button><button id="zout">Zoom out</button><button id="reset">Reset</button>
+    <span id="schedbox"></span>
+    <label>Warps <input type="text" id="warps" placeholder="e.g. 0-7,12"></label>
+    <label>Window <input type="number" id="win" value="100" min="8" step="8"> cycles</label>
+    <label><input type="checkbox" id="ticks" checked> issue ticks</label>
+    <label><input type="checkbox" id="stallrec"> stall records</label>
+  </div>
+  <div class="legend" id="legend"></div>
+  <div id="stage"><canvas id="cv"></canvas><div id="tip"></div></div>
+  <div class="hint">Scroll to zoom around the cursor, drag to pan, double-click to reset. Click a legend entry to highlight one state group. Tables below describe the visible range and the selected warps.</div>
+  <div class="panels">
+    <div class="panel"><h2>Warp-cycle states (WARP_STATE)</h2><div class="note">Every resident warp, every cycle, classified with the simulator's NCU-style stall reasons.</div><table id="t_state"></table></div>
+    <div class="panel"><h2>Issue-trace records (INSTRUCTION_ISSUE)</h2><div class="note">Records exist only for warps the scheduler examined; counts are records, not cycles.</div><table id="t_ev"></table></div>
+    <div class="panel"><h2>Top instructions by stall records</h2><div class="note">pprof-style: flat = stall records at this PC, sum% = running total.</div><table id="t_pc"></table></div>
+    <div class="panel"><h2>Lowest-issue windows</h2><div class="note" id="winnote"></div><table id="t_win"></table></div>
+    <div class="panel"><h2>Trace and load metadata</h2><table class="meta" id="t_meta"></table></div>
+  </div>
+</div>
+<script id="data" type="application/json">/*__DATA__*/</script>
+<script>
+(function () {
+'use strict';
+const T0 = performance.now();
+const D = JSON.parse(document.getElementById('data').textContent);
+const T1 = performance.now();
+
+// ---- state groups (fine reason -> group) ----
+const GROUPS = [
+  { key: 'dep',    name: 'Dependency (scoreboard)',             css: '--g-dep' },
+  { key: 'drain',  name: 'Drain (exited, stores pending)',      css: '--g-noinst' },
+  { key: 'sync',   name: 'Barrier / async wait',                css: '--g-sync' },
+  { key: 'other',  name: 'Other (not selected, throttle, fetch)', css: '--g-ready' },
+  { key: 'issued', name: 'Issued',                              css: '--g-issued' },
+];
+const R2G = {
+  Selected: 4, NotSelected: 3, MathPipeThrottle: 3, MioThrottle: 3, PipeStallOther: 3,
+  NoInstruction: 3, Drain: 1, Barrier: 2, Membar: 2, WaitTMA: 2, WaitWGMMA: 2, WaitTCGen05: 2, Atomic: 2,
+  SB_MemGlobal: 0, SB_MemShared: 0, SB_TensorCore: 0, SB_SpInt: 0, SB_Sfu: 0, SB_Tma: 0, SB_Other: 0,
+};
+const REASONS = D.reasons;
+const reasonGroup = REASONS.map(r => R2G[r]);
+const cs = getComputedStyle(document.querySelector('.viz-root'));
+const hex2rgb = h => { h = h.trim().replace('#', ''); return [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16)); };
+const GCOL = GROUPS.map(g => hex2rgb(cs.getPropertyValue(g.css)));
+GROUPS.forEach((g, i) => g.color = '#' + GCOL[i].map(v => v.toString(16).padStart(2, '0')).join(''));
+
+// ---- decode data ----
+const M = D.meta;
+const first = M.first_cycle, last = M.last_cycle, span = last - first + 1;
+const ev = D.events;
+const nEv = ev.c.length;
+const evCyc = new Int32Array(nEv);
+{ let acc = 0; for (let i = 0; i < nEv; i++) { acc += ev.c[i]; evCyc[i] = acc; } }
+const warpIds = Object.keys(D.warp_sched).map(Number).sort((a, b) => a - b);
+const warpSched = {}; for (const w of warpIds) warpSched[w] = D.warp_sched[w];
+const nSched = Math.max(1, ...Object.values(warpSched).map(s => s + 1));
+// dense per-warp reason code array (-1 = not resident)
+const dense = {};
+for (const w of warpIds) {
+  const a = new Int8Array(span).fill(-1);
+  const r = D.runs[w] || [];
+  for (let i = 0; i < r.length; i += 3) a.fill(r[i + 2], r[i] - first, r[i] - first + r[i + 1]);
+  dense[w] = a;
+}
+const hasState = Object.keys(D.runs).length > 0;
+// per-warp event index lists (sorted by cycle)
+const evByWarp = {};
+for (let i = 0; i < nEv; i++) (evByWarp[ev.w[i]] = evByWarp[ev.w[i]] || []).push(i);
+const T2 = performance.now();
+
+// ---- view state ----
+let v0 = first, v1 = last + 1;           // visible [v0, v1)
+let schedOn = new Array(nSched).fill(true);
+let warpFilter = null;                    // Set or null
+let hiGroup = -1;                         // highlighted group
+const $ = id => document.getElementById(id);
+
+function visibleWarps() {
+  return warpIds.filter(w => schedOn[warpSched[w]] && (!warpFilter || warpFilter.has(w)))
+                .sort((a, b) => (warpSched[a] - warpSched[b]) || (a - b));
+}
+function parseWarpFilter(s) {
+  s = s.trim(); if (!s) return null;
+  const out = new Set();
+  for (const part of s.split(',')) {
+    const m = part.trim().match(/^(\d+)(?:-(\d+))?$/);
+    if (!m) continue;
+    const a = +m[1], b = m[2] !== undefined ? +m[2] : a;
+    for (let w = Math.min(a, b); w <= Math.max(a, b); w++) out.add(w);
+  }
+  return out;
+}
+
+// issues per cycle for current filter
+let issuePerCycle = new Int32Array(span);
+let activePerCycle = new Int32Array(span);
+function recomputeSeries() {
+  const ws = new Set(visibleWarps());
+  issuePerCycle = new Int32Array(span);
+  for (let i = 0; i < nEv; i++) if (ev.e[i] === 0 && ws.has(ev.w[i])) issuePerCycle[evCyc[i] - first]++;
+  activePerCycle = new Int32Array(span);
+  for (const w of ws) { const a = dense[w]; for (let c = 0; c < span; c++) if (a[c] >= 0) activePerCycle[c]++; }
+}
+
+// ---- canvas layout ----
+const cv = $('cv'), ctx = cv.getContext('2d');
+const L = { left: 64, right: 14, top: 8, issueH: 64, gap: 10, activeH: 34, axisH: 20, rowGap: 0 };
+let rowH = 8, rows = [];
+function layout() {
+  rows = visibleWarps();
+  const W = $('stage').clientWidth;
+  rowH = Math.max(3, Math.min(22, Math.floor(420 / Math.max(1, rows.length))));
+  const H = L.top + L.issueH + L.gap + L.activeH + L.gap + rows.length * rowH + 8 + L.axisH;
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = W * dpr; cv.height = H * dpr; cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { W, H, plotW: W - L.left - L.right, rowsTop: L.top + L.issueH + L.gap + L.activeH + L.gap };
+}
+let G = null;
+
+function niceStep(range, target) {
+  const raw = range / target, p = Math.pow(10, Math.floor(Math.log10(raw)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= raw) return m * p;
+  return 10 * p;
+}
+function binBounds(px, plotW) { // pixel column -> [ca, cb) cycles (absolute)
+  const cpp = (v1 - v0) / plotW;
+  const ca = Math.floor(v0 + px * cpp), cb = Math.max(ca + 1, Math.floor(v0 + (px + 1) * cpp));
+  return [ca, cb];
+}
+
+function lowWindows() {
+  const Wc = Math.max(8, +$('win').value || 100);
+  const lo = Math.max(v0, first), hi = Math.min(v1, last + 1);
+  const wins = [];
+  for (let s = lo; s + Wc <= hi; s += Wc) {
+    let is = 0, act = 0;
+    for (let c = s; c < s + Wc; c++) { is += issuePerCycle[c - first]; act += activePerCycle[c - first]; }
+    if (act === 0) continue;          // no resident warp: not an issue-capacity loss
+    wins.push({ s, e: s + Wc, is, act: act / Wc });
+  }
+  const sorted = wins.slice().sort((a, b) => a.is - b.is || a.s - b.s);
+  const k = Math.max(1, Math.round(wins.length * 0.1));
+  return { Wc, wins, low: sorted.slice(0, k), k };
+}
+
+function draw() {
+  G = layout();
+  const { W, plotW, rowsTop } = G;
+  ctx.clearRect(0, 0, W, G.H);
+  ctx.font = '11px system-ui, sans-serif';
+  const x = c => L.left + (c - v0) / (v1 - v0) * plotW;
+  const cpp = (v1 - v0) / plotW;
+
+  // low-issue windows (shaded behind tracks)
+  const LW = lowWindows();
+  ctx.fillStyle = 'rgba(25,25,25,0.07)';
+  for (const w of LW.low) ctx.fillRect(x(w.s), L.top, Math.max(1, x(w.e) - x(w.s)), rowsTop - L.top - L.gap);
+
+  // track 1: issued instructions per bin (single series, bars from baseline)
+  const binsIs = new Float64Array(plotW), binsAct = new Float64Array(plotW);
+  let maxIs = 0, maxAct = 0;
+  for (let px = 0; px < plotW; px++) {
+    const [ca, cb] = binBounds(px, plotW);
+    let s = 0, a = 0, n = 0;
+    for (let c = Math.max(ca, first); c < Math.min(cb, last + 1); c++) { s += issuePerCycle[c - first]; a += activePerCycle[c - first]; n++; }
+    binsIs[px] = n ? s / n : 0; binsAct[px] = n ? a / n : 0;
+    maxIs = Math.max(maxIs, binsIs[px]); maxAct = Math.max(maxAct, binsAct[px]);
+  }
+  const yMaxIs = Math.max(1, nSched, Math.ceil(maxIs));
+  ctx.fillStyle = GROUPS[4].color;
+  for (let px = 0; px < plotW; px++) {
+    const h = binsIs[px] / yMaxIs * L.issueH;
+    if (h > 0) ctx.fillRect(L.left + px, L.top + L.issueH - h, 1, h);
+  }
+  ctx.strokeStyle = '#d0d0d0'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(L.left, L.top + L.issueH + .5); ctx.lineTo(L.left + plotW, L.top + L.issueH + .5); ctx.stroke();
+  ctx.fillStyle = cs.getPropertyValue('--text-secondary');
+  ctx.textAlign = 'right';
+  ctx.fillText('issued/cyc', L.left - 6, L.top + 10);
+  ctx.fillText(yMaxIs.toFixed(0), L.left - 6, L.top + 22);
+  ctx.fillText('0', L.left - 6, L.top + L.issueH);
+
+  // track 2: resident warps (line)
+  const aTop = L.top + L.issueH + L.gap;
+  const yMaxAct = Math.max(1, Math.ceil(maxAct));
+  ctx.strokeStyle = '#555'; ctx.lineWidth = 1.5; ctx.beginPath();
+  for (let px = 0; px < plotW; px++) {
+    const y = aTop + L.activeH - binsAct[px] / yMaxAct * L.activeH;
+    px ? ctx.lineTo(L.left + px + .5, y) : ctx.moveTo(L.left + .5, y);
+  }
+  ctx.stroke();
+  ctx.fillText('resident', L.left - 6, aTop + 10);
+  ctx.fillText(yMaxAct.toFixed(0), L.left - 6, aTop + 22);
+
+  // warp rows (state colors via ImageData)
+  const dpr = window.devicePixelRatio || 1;
+  const rowsH = rows.length * rowH;
+  if (rows.length && hasState) {
+    const img = ctx.createImageData(Math.round(plotW * dpr), Math.max(1, Math.round(rowsH * dpr)));
+    const iw = img.width, data = img.data;
+    const counts = new Int32Array(GROUPS.length);
+    const colRGB = GCOL.map((c, gi) => (hiGroup >= 0 && gi !== hiGroup) ? c.map(v => Math.round(v + (255 - v) * 0.78)) : c);
+    for (let r = 0; r < rows.length; r++) {
+      const a = dense[rows[r]];
+      const y0 = Math.round(r * rowH * dpr), y1 = Math.round(((r + 1) * rowH - (rowH >= 6 ? 1 : 0)) * dpr);
+      for (let ix = 0; ix < iw; ix++) {
+        const [ca, cb] = binBounds(ix / dpr, plotW);
+        counts.fill(0); let any = false;
+        for (let c = Math.max(ca, first); c < Math.min(cb, last + 1); c++) {
+          const code = a[c - first]; if (code >= 0) { counts[reasonGroup[code]]++; any = true; }
+        }
+        if (!any) continue;
+        let best = 0; for (let g = 1; g < counts.length; g++) if (counts[g] > counts[best] || (counts[g] === counts[best] && g === 4)) best = g;
+        const col = colRGB[best];
+        for (let y = y0; y < y1; y++) { const o = (y * iw + ix) * 4; data[o] = col[0]; data[o + 1] = col[1]; data[o + 2] = col[2]; data[o + 3] = 255; }
+      }
+    }
+    // putImageData ignores the transform, so place in device pixels
+    ctx.putImageData(img, Math.round(L.left * dpr), Math.round(rowsTop * dpr));
+  }
+  // issue ticks / stall-record marks
+  if (rows.length && ($('ticks').checked || $('stallrec').checked) && cpp <= 6) {
+    const rowIdx = {}; rows.forEach((w, i) => rowIdx[w] = i);
+    for (let i = 0; i < nEv; i++) {
+      const c = evCyc[i]; if (c < v0 || c >= v1) continue;
+      const ri = rowIdx[ev.w[i]]; if (ri === undefined) continue;
+      const xx = x(c), w = Math.max(1, plotW / (v1 - v0));
+      if (ev.e[i] === 0 && $('ticks').checked) { ctx.fillStyle = '#111'; ctx.fillRect(xx, rowsTop + ri * rowH, Math.min(w, 2), Math.max(2, rowH * 0.45)); }
+      else if (ev.e[i] !== 0 && $('stallrec').checked) { ctx.fillStyle = ev.e[i] === 1 ? '#0e3d7e' : '#444'; ctx.fillRect(xx, rowsTop + (ri + 1) * rowH - Math.max(1, rowH * 0.3) - 1, Math.min(w, 2), Math.max(1, rowH * 0.3)); }
+    }
+  }
+  // row labels (scheduler groups)
+  ctx.textAlign = 'right'; ctx.fillStyle = cs.getPropertyValue('--text-secondary');
+  let lastS = -1;
+  rows.forEach((w, i) => {
+    const y = rowsTop + i * rowH;
+    if (warpSched[w] !== lastS) {
+      lastS = warpSched[w];
+      ctx.fillText('sched ' + lastS, L.left - 6, y + Math.min(11, rowH + 9));
+      if (i) { ctx.strokeStyle = '#bdbdbd'; ctx.beginPath(); ctx.moveTo(L.left, y + .5); ctx.lineTo(L.left + plotW, y + .5); ctx.stroke(); }
+    } else if (rowH >= 12) ctx.fillText('w' + w, L.left - 6, y + rowH - 3);
+  });
+  // x axis
+  const axY = rowsTop + rowsH + 8;
+  const step = niceStep(v1 - v0, Math.max(2, plotW / 110));
+  ctx.textAlign = 'center'; ctx.strokeStyle = '#c8c8c8';
+  for (let c = Math.ceil(v0 / step) * step; c < v1; c += step) {
+    const xx = Math.round(x(c)) + .5;
+    ctx.beginPath(); ctx.moveTo(xx, axY - 4); ctx.lineTo(xx, axY); ctx.stroke();
+    // skip a label that would run into the axis title at the left
+    if (xx - ctx.measureText(String(c)).width / 2 >= L.left - 2) ctx.fillText(String(c), xx, axY + 12);
+  }
+  ctx.textAlign = 'right'; ctx.fillText('cycle', L.left - 6, axY + 12);
+  $('c0').value = Math.round(v0); $('c1').value = Math.round(v1 - 1);
+  tables(LW);
+}
+
+// ---- summary tables ----
+const fmt = n => n.toLocaleString('en-US');
+const pct = (a, b) => b ? (100 * a / b).toFixed(1) + '%' : '-';
+function swatch(g) { return '<span class="sw" style="display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;background:' + GROUPS[g].color + '"></span>'; }
+function tables(LW) {
+  const ws = visibleWarps(), wset = new Set(ws);
+  const lo = Math.max(v0, first), hi = Math.min(v1, last + 1);
+  // states
+  const rc = new Float64Array(REASONS.length); let tot = 0;
+  const gc = new Float64Array(GROUPS.length);
+  for (const w of ws) { const a = dense[w]; for (let c = lo; c < hi; c++) { const k = a[c - first]; if (k >= 0) { rc[k]++; tot++; gc[reasonGroup[k]]++; } } }
+  const order = REASONS.map((r, i) => i).filter(i => rc[i] > 0).sort((a, b) => rc[b] - rc[a]);
+  let cum = 0, h = '<tr><th class="l">state</th><th>warp-cycles</th><th>%</th><th>sum%</th></tr>';
+  for (const i of order) { cum += rc[i]; h += '<tr><td class="l">' + swatch(reasonGroup[i]) + REASONS[i] + '</td><td>' + fmt(rc[i]) + '</td><td>' + pct(rc[i], tot) + '</td><td>' + pct(cum, tot) + '</td></tr>'; }
+  h += '<tr><td class="l"><b>total</b></td><td><b>' + fmt(tot) + '</b></td><td></td><td></td></tr>';
+  $('t_state').innerHTML = hasState ? h : '<tr><td class="l">No WARP_STATE records in this trace.</td></tr>';
+  // legend counts
+  GROUPS.forEach((g, i) => { const el = document.querySelector('.legend .item[data-g="' + i + '"] .cnt'); if (el) el.textContent = tot ? pct(gc[i], tot) : ''; });
+  // events by event/prod and per PC
+  const ec = {}, pcStall = {}, pcIss = {};
+  let nIss = 0, nStall = 0;
+  for (let i = 0; i < nEv; i++) {
+    const c = evCyc[i]; if (c < lo || c >= hi || !wset.has(ev.w[i])) continue;
+    const key = D.events_labels[ev.e[i]] + (ev.e[i] === 1 ? ' / ' + D.prods[ev.r[i]] : '');
+    ec[key] = (ec[key] || 0) + 1;
+    if (ev.e[i] === 0) { nIss++; pcIss[ev.p[i]] = (pcIss[ev.p[i]] || 0) + 1; }
+    else { nStall++; pcStall[ev.p[i]] = (pcStall[ev.p[i]] || 0) + 1; }
+  }
+  const tEv = nIss + nStall;
+  h = '<tr><th class="l">event / producer</th><th>records</th><th>%</th></tr>';
+  for (const [k, n] of Object.entries(ec).sort((a, b) => b[1] - a[1])) h += '<tr><td class="l">' + k + '</td><td>' + fmt(n) + '</td><td>' + pct(n, tEv) + '</td></tr>';
+  $('t_ev').innerHTML = h;
+  const pcs = Object.keys(pcStall).map(Number).sort((a, b) => pcStall[b] - pcStall[a]).slice(0, 15);
+  cum = 0; h = '<tr><th>flat</th><th>flat%</th><th>sum%</th><th>issued</th><th class="l">instruction</th></tr>';
+  for (const p of pcs) { cum += pcStall[p]; h += '<tr><td>' + fmt(pcStall[p]) + '</td><td>' + pct(pcStall[p], nStall) + '</td><td>' + pct(cum, nStall) + '</td><td>' + fmt(pcIss[p] || 0) + '</td><td class="code">0x' + D.pcs[p][0].toString(16) + ' ' + D.pcs[p][2].replace(/</g, '&lt;') + '</td></tr>'; }
+  $('t_pc').innerHTML = h;
+  // low windows
+  $('winnote').textContent = LW.wins.length + ' windows of ' + LW.Wc + ' cycles with resident warps; lowest ' + LW.k + ' (10%) shaded. Click a row to zoom.';
+  h = '<tr><th>start</th><th>issued</th><th>IPC</th><th>resident</th><th class="l">dominant state</th></tr>';
+  for (const w of LW.low.slice(0, 12)) {
+    const g2 = new Float64Array(GROUPS.length);
+    for (const ww of ws) { const a = dense[ww]; for (let c = w.s; c < w.e; c++) { const k = a[c - first]; if (k >= 0) g2[reasonGroup[k]]++; } }
+    let b = 0; for (let g = 1; g < g2.length; g++) if (g2[g] > g2[b]) b = g;
+    h += '<tr class="click" data-s="' + w.s + '" data-e="' + w.e + '"><td>' + fmt(w.s) + '</td><td>' + w.is + '</td><td>' + (w.is / LW.Wc).toFixed(2) + '</td><td>' + w.act.toFixed(1) + '</td><td class="l">' + swatch(b) + GROUPS[b].name + '</td></tr>';
+  }
+  $('t_win').innerHTML = h;
+  $('t_win').querySelectorAll('tr.click').forEach(tr => tr.onclick = () => { const s = +tr.dataset.s, e = +tr.dataset.e, pad = (e - s) * 2; v0 = Math.max(first, s - pad); v1 = Math.min(last + 1, e + pad); draw(); });
+}
+
+// ---- tooltip ----
+const tip = $('tip');
+function onMove(e) {
+  if (!G) return;
+  const rect = cv.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const px = mx - L.left;
+  if (px < 0 || px >= G.plotW) { tip.style.display = 'none'; return; }
+  const [ca, cb] = binBounds(px, G.plotW);
+  let html = '';
+  if (my >= G.rowsTop && my < G.rowsTop + rows.length * rowH) {
+    const w = rows[Math.floor((my - G.rowsTop) / rowH)];
+    const a = dense[w];
+    html += '<div><b>warp ' + w + '</b> <span class="k">(scheduler ' + warpSched[w] + ')</span> &middot; cycle ' + (cb - ca > 1 ? fmt(ca) + '&ndash;' + fmt(cb - 1) : fmt(ca)) + '</div>';
+    const rc = {}; let n = 0;
+    for (let c = Math.max(ca, first); c < Math.min(cb, last + 1); c++) { const k = a[c - first]; if (k >= 0) { rc[k] = (rc[k] || 0) + 1; n++; } }
+    if (!n) html += '<div class="k">not resident</div>';
+    for (const [k, cnt] of Object.entries(rc).sort((x, y) => y[1] - x[1]).slice(0, 5))
+      html += '<div>' + swatch(reasonGroup[k]) + REASONS[k] + (n > 1 ? ' <span class="k">' + pct(cnt, n) + '</span>' : '') + '</div>';
+    const list = evByWarp[w] || [];
+    let lo = 0, hi = list.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (evCyc[list[m]] < ca) lo = m + 1; else hi = m; }
+    let shown = 0;
+    for (let j = lo; j < list.length && evCyc[list[j]] < cb && shown < 6; j++, shown++) {
+      const i = list[j];
+      html += '<div class="k">' + fmt(evCyc[i]) + ' ' + D.events_labels[ev.e[i]] + (ev.e[i] === 1 ? ' (' + D.prods[ev.r[i]] + ')' : '') + ': <span style="font-family:ui-monospace,Consolas,monospace">' + D.pcs[ev.p[i]][2].replace(/</g, '&lt;') + '</span></div>';
+    }
+  } else if (my < G.rowsTop) {
+    let s = 0, a = 0, nn = 0;
+    for (let c = Math.max(ca, first); c < Math.min(cb, last + 1); c++) { s += issuePerCycle[c - first]; a += activePerCycle[c - first]; nn++; }
+    html = '<div>cycle ' + (cb - ca > 1 ? fmt(ca) + '&ndash;' + fmt(cb - 1) : fmt(ca)) + '</div><div>issued: <b>' + s + '</b> (' + (nn ? (s / nn).toFixed(2) : 0) + '/cycle)</div><div>resident warps: ' + (nn ? (a / nn).toFixed(1) : 0) + '</div>';
+  } else { tip.style.display = 'none'; return; }
+  tip.innerHTML = html; tip.style.display = 'block';
+  const tw = tip.offsetWidth, th = tip.offsetHeight;
+  tip.style.left = Math.min(mx + 14, G.W - tw - 4) + 'px';
+  tip.style.top = Math.min(my + 14, G.H - th - 4) + 'px';
+}
+cv.addEventListener('mousemove', onMove);
+cv.addEventListener('mouseleave', () => tip.style.display = 'none');
+
+// ---- zoom / pan ----
+function clampView() {
+  const minSpan = 20;
+  if (v1 - v0 < minSpan) { const m = (v0 + v1) / 2; v0 = m - minSpan / 2; v1 = m + minSpan / 2; }
+  if (v1 - v0 > span) { v0 = first; v1 = last + 1; }
+  if (v0 < first) { v1 += first - v0; v0 = first; }
+  if (v1 > last + 1) { v0 -= v1 - last - 1; v1 = last + 1; }
+}
+let raf = 0; const redraw = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); }); };
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  const rect = cv.getBoundingClientRect(); const px = e.clientX - rect.left - L.left;
+  const f = Math.exp(e.deltaY * 0.0015);
+  const cAt = v0 + Math.max(0, Math.min(1, px / G.plotW)) * (v1 - v0);
+  v0 = cAt - (cAt - v0) * f; v1 = cAt + (v1 - cAt) * f; clampView(); redraw();
+}, { passive: false });
+let drag = null;
+cv.addEventListener('mousedown', e => { drag = { x: e.clientX, v0, v1 }; });
+window.addEventListener('mouseup', () => drag = null);
+window.addEventListener('mousemove', e => { if (!drag) return; const d = (e.clientX - drag.x) / G.plotW * (drag.v1 - drag.v0); v0 = drag.v0 - d; v1 = drag.v1 - d; clampView(); redraw(); });
+cv.addEventListener('dblclick', () => { v0 = first; v1 = last + 1; draw(); });
+$('apply').onclick = () => { v0 = +$('c0').value; v1 = +$('c1').value + 1; clampView(); warpFilter = parseWarpFilter($('warps').value); recomputeSeries(); draw(); };
+$('zin').onclick = () => { const m = (v0 + v1) / 2, h = (v1 - v0) / 4; v0 = m - h; v1 = m + h; clampView(); draw(); };
+$('zout').onclick = () => { const m = (v0 + v1) / 2, h = (v1 - v0); v0 = m - h; v1 = m + h; clampView(); draw(); };
+$('reset').onclick = () => { v0 = first; v1 = last + 1; draw(); };
+['ticks', 'stallrec', 'win'].forEach(id => $(id).addEventListener('change', draw));
+$('warps').addEventListener('change', () => { warpFilter = parseWarpFilter($('warps').value); recomputeSeries(); draw(); });
+window.addEventListener('resize', redraw);
+
+// scheduler checkboxes and legend
+$('schedbox').innerHTML = Array.from({ length: nSched }, (_, s) => '<label><input type="checkbox" data-s="' + s + '" checked> sched ' + s + '</label>').join(' ');
+$('schedbox').querySelectorAll('input').forEach(cb => cb.onchange = () => { schedOn[+cb.dataset.s] = cb.checked; recomputeSeries(); draw(); });
+$('legend').innerHTML = GROUPS.map((g, i) => '<div class="item" data-g="' + i + '"><span class="sw" style="background:' + g.color + '"></span>' + g.name + ' <span class="cnt"></span></div>').join('');
+$('legend').querySelectorAll('.item').forEach(it => it.onclick = () => {
+  const g = +it.dataset.g; hiGroup = hiGroup === g ? -1 : g;
+  $('legend').querySelectorAll('.item').forEach(o => o.classList.toggle('off', hiGroup >= 0 && +o.dataset.g !== hiGroup));
+  draw();
+});
+
+// header + metadata
+$('title').textContent = 'Issue and stall timeline: ' + (M.name || 'trace') + ', SM ' + M.core;
+$('subtitle').textContent = fmt(span) + ' cycles (' + fmt(first) + '–' + fmt(last) + '), ' + warpIds.length + ' warp slots, ' + nSched + ' schedulers, ' + fmt(nEv) + ' INSTRUCTION_ISSUE records, ' + fmt(M.state_records) + ' WARP_STATE records';
+recomputeSeries();
+draw();
+const T3 = performance.now();
+window.__vizTiming = { json_parse_ms: +(T1 - T0).toFixed(1), prepare_ms: +(T2 - T1).toFixed(1), first_render_ms: +(T3 - T2).toFixed(1), total_ms: +(T3 - T0).toFixed(1) };
+const mrows = [
+  ['source log', (M.log_bytes / 1e6).toFixed(1) + ' MB, ' + fmt(M.log_lines) + ' lines'],
+  ['parser', M.parse_seconds + ' s'],
+  ['simulator cycles', M.stats && M.stats.gpu_tot_sim_cycle !== undefined ? fmt(M.stats.gpu_tot_sim_cycle) : '-'],
+  ['warp instructions on this SM', M.w_icount_this_sm !== null && M.w_icount_this_sm !== undefined ? fmt(M.w_icount_this_sm) : '-'],
+  ['ISSUE records on this SM', fmt(ev.e.reduce((s, e) => s + (e === 0 ? 1 : 0), 0))],
+  ['viewer load (parse / prepare / render)', window.__vizTiming.json_parse_ms + ' / ' + window.__vizTiming.prepare_ms + ' / ' + window.__vizTiming.first_render_ms + ' ms'],
+];
+$('t_meta').innerHTML = mrows.map(r => '<tr><td class="l" style="color:var(--text-secondary)">' + r[0] + '</td><td class="l">' + r[1] + '</td></tr>').join('');
+})();
+</script>
+</body>
+</html>

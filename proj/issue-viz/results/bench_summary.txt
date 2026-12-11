@@ -1,0 +1,11 @@
+config                             vectorAdd wall/log          GEMM wall/log
+none                           44.8+-0.5 (+0.0%) 0.2MB  55.5+-1.4 (+0.0%) 0.2MB
+INSTRUCTION_ISSUE              46.8+-1.1 (+4.5%) 150.6MB  56.1+-0.7 (+1.1%) 61.2MB
+WARP_STATE                     43.8+-1.0 (-2.2%) 12.4MB  54.6+-0.3 (-1.6%) 19.5MB
+INSTRUCTION_ISSUE,WARP_STATE   45.0+-1.6 (+0.4%) 162.8MB  55.9+-0.5 (+0.7%) 80.5MB
+
+% LaTeX rows
+none (baseline) & 44.8 $\pm$ 0.5 & 0.2 & 55.5 $\pm$ 1.4 & 0.2 \\
+\cc{INSTRUCTION\_ISSUE} & 46.8 $\pm$ 1.1 & 150.6 & 56.1 $\pm$ 0.7 & 61.2 \\
+\cc{WARP\_STATE} & 43.8 $\pm$ 1.0 & 12.4 & 54.6 $\pm$ 0.3 & 19.5 \\
+\cc{both} & 45.0 $\pm$ 1.6 & 162.8 & 55.9 $\pm$ 0.5 & 80.5 \\

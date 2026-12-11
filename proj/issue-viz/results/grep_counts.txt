@@ -1,0 +1,4 @@
+vectoradd both grep: issue=688480 state=100190
+vectoradd both_mio0 grep: issue=689515 state=100019
+gemm both grep: issue=178308 state=268276
+gemm both_mio0 grep: issue=178308 state=268276

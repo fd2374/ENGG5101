@@ -1,0 +1,4 @@
+[submodule "proj/FlashGPU-Sim"]
+	path = proj/FlashGPU-Sim
+	url = https://github.com/FlashGPU-Sim/FlashGPU-Sim.git
+	branch = flash
